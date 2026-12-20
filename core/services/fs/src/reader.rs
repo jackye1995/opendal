@@ -45,8 +45,15 @@ impl FsReader {
 pub struct FsReaderHandle {
     core: Arc<FsCore>,
     file: Arc<File>,
+    metadata: Metadata,
     #[cfg(target_os = "linux")]
     direct_io: Option<DirectIoAlignment>,
+}
+
+impl FsReaderHandle {
+    pub(super) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
 }
 
 impl oio::PositionRead for FsReader {
@@ -94,9 +101,8 @@ impl oio::PositionRead for FsReader {
                 ));
             }
 
-            if if_modified_since.is_some() || if_unmodified_since.is_some() {
-                let modified = metadata.modified().map_err(new_std_io_error)?;
-                let modified = Timestamp::try_from(modified)?;
+            let metadata = file_metadata(&metadata)?.build();
+            if let Some(modified) = metadata.last_modified() {
                 if if_modified_since.is_some_and(|since| modified <= since) {
                     return Err(Error::new(
                         ErrorKind::ConditionNotMatch,
@@ -114,6 +120,7 @@ impl oio::PositionRead for FsReader {
             Ok(FsReaderHandle {
                 core,
                 file: file.into(),
+                metadata,
                 #[cfg(target_os = "linux")]
                 direct_io,
             })

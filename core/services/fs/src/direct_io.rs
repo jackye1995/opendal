@@ -76,10 +76,14 @@ impl DirectIoAlignment {
         path: &Path,
         operation: ServiceOperation,
         create_new: bool,
+        file_mode: Option<u32>,
     ) -> Result<(File, Self)> {
         if create_new {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
+            if let Some(mode) = file_mode {
+                options.mode(mode);
+            }
             let file = Self::open_raw(path, options, operation)?;
             return Self::discover_or_cleanup(path, file, operation, true);
         }
@@ -104,6 +108,9 @@ impl DirectIoAlignment {
             // created the file and can remove it if direct I/O discovery fails.
             let mut create = OpenOptions::new();
             create.write(true).create_new(true);
+            if let Some(mode) = file_mode {
+                create.mode(mode);
+            }
             match Self::open_raw(path, create, operation) {
                 Ok(file) => return Self::discover_or_cleanup(path, file, operation, true),
                 Err(err) if err.kind() == OpendalErrorKind::ConditionNotMatch => {
@@ -121,6 +128,9 @@ impl DirectIoAlignment {
 
         let mut fallback = OpenOptions::new();
         fallback.write(true).create(true);
+        if let Some(mode) = file_mode {
+            fallback.mode(mode);
+        }
         let file = Self::open_raw(path, fallback, operation)?;
         let (file, alignment) = Self::discover_or_cleanup(path, file, operation, false)?;
         file.set_len(0).map_err(new_std_io_error)?;

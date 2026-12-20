@@ -51,6 +51,7 @@ pub struct PositionReader<R: PositionRead> {
     reader: Arc<R>,
     handle: Arc<OnceCell<R::Handle>>,
     max_buf_size: usize,
+    metadata: Option<fn(&R::Handle) -> &Metadata>,
 }
 
 impl<R: PositionRead> PositionReader<R> {
@@ -60,7 +61,14 @@ impl<R: PositionRead> PositionReader<R> {
             reader: Arc::new(reader),
             handle: Arc::new(OnceCell::new()),
             max_buf_size: DEFAULT_POSITION_READ_MAX_BUF_SIZE,
+            metadata: None,
         }
+    }
+
+    /// Return complete object metadata from the handle used for the read.
+    pub fn with_metadata(mut self, metadata: fn(&R::Handle) -> &Metadata) -> Self {
+        self.metadata = Some(metadata);
+        self
     }
 
     /// Set the maximum buffer size used by [`PositionReader`].
@@ -110,10 +118,13 @@ impl<R: PositionRead> oio::Read for PositionReader<R> {
             size,
             self.max_buf_size,
         );
-        Ok((
-            RpRead::default(),
-            Box::new(stream) as Box<dyn oio::ReadStreamDyn>,
-        ))
+        let rp = match self.metadata {
+            Some(metadata) if size != Some(0) => {
+                RpRead::new(metadata(self.handle().await?).clone())
+            }
+            _ => RpRead::default(),
+        };
+        Ok((rp, Box::new(stream) as Box<dyn oio::ReadStreamDyn>))
     }
 
     async fn read(&self, range: BytesRange) -> Result<(RpRead, Buffer)> {
@@ -155,7 +166,11 @@ impl<R: PositionRead> oio::Read for PositionReader<R> {
             bufs.push(buf);
         }
 
-        Ok((RpRead::default(), bufs.into_iter().flatten().collect()))
+        let rp = match self.metadata {
+            Some(metadata) if size != 0 => RpRead::new(metadata(self.handle().await?).clone()),
+            _ => RpRead::default(),
+        };
+        Ok((rp, bufs.into_iter().flatten().collect()))
     }
 }
 

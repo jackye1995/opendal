@@ -22,6 +22,11 @@ the modification time reported by the opened file's metadata, including
 subsecond precision when available. When both conditions are set, both must
 match.
 
+On Unix, file metadata from a read includes the ETag and modification time
+of the opened file. After `reader.read(..).await?`, use `reader.metadata()`
+to get the metadata for that read. Successful writes and stat calls return
+the same ETag while the file version remains current.
+
 ## Write
 
 With `atomic_write_dir` configured, unconditional writes with `append(true)`
@@ -37,6 +42,19 @@ it. Other platforms publish the staged file through a hard link that
 atomically fails on an existing destination. The staging directory and the
 destination must be on the same filesystem. Without `atomic_write_dir`,
 conditional writes use exclusive file creation on all supported platforms.
+
+On Unix, `atomic_write_dir` also enables `if_match(etag)` for non-append
+writes to regular files. Staged publishers and file deletes lock the
+destination's parent directory, so the ETag is checked in the same critical
+section as publication across operators and processes. A stale ETag or
+missing destination returns [`opendal_core::ErrorKind::ConditionNotMatch`].
+Use staged writes for all writers of these files. In-place writes, copies,
+renames, directory moves and filesystem tools outside this locking protocol
+can interfere with conditional updates.
+
+Use `file_mode` and `dir_mode` to set Unix permissions at creation time,
+subject to the process umask. A staged overwrite preserves existing file
+permission bits, further restricted by the configured file mode when set.
 
 ## List
 

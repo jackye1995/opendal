@@ -17,6 +17,8 @@
 
 #[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -29,6 +31,10 @@ pub struct FsCore {
     pub capability: Capability,
     pub root: PathBuf,
     pub atomic_write_dir: Option<PathBuf>,
+    #[cfg(unix)]
+    pub file_mode: Option<u32>,
+    #[cfg(unix)]
+    pub dir_mode: Option<u32>,
     pub direct_io: bool,
     pub buf_pool: oio::PooledBuf,
 }
@@ -37,6 +43,16 @@ impl FsCore {
     #[inline]
     pub fn root_join(&self, path: &str) -> Result<PathBuf> {
         confined_join(&self.root, path)
+    }
+
+    async fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        if let Some(mode) = self.dir_mode {
+            builder.mode(mode);
+        }
+        builder.create(path).await
     }
 
     // Build write path and ensure the parent dirs created
@@ -70,7 +86,7 @@ impl FsCore {
             })?
             .to_path_buf();
 
-        if let Err(err) = tokio::fs::create_dir_all(&parent).await {
+        if let Err(err) = self.create_dir_all(&parent).await {
             return Err(map_io_error(refine_path_error(err, &parent).await));
         }
 
@@ -79,7 +95,7 @@ impl FsCore {
 
     pub async fn fs_create_dir(&self, path: &str) -> Result<()> {
         let p = self.root_join(path)?;
-        if let Err(err) = tokio::fs::create_dir_all(&p).await {
+        if let Err(err) = self.create_dir_all(&p).await {
             #[cfg(windows)]
             if matches!(
                 err.kind(),
@@ -111,30 +127,18 @@ impl FsCore {
                 return Err(new_std_io_error(err));
             }
         };
-        let mode = if meta.is_dir() {
-            EntryMode::DIR
-        } else if meta.is_file() {
-            EntryMode::FILE
-        } else {
-            EntryMode::Unknown
-        };
-        let mut m = match mode {
-            EntryMode::FILE => MetadataBuilder::file(meta.len()),
-            EntryMode::DIR => MetadataBuilder::dir(),
-            EntryMode::Unknown => MetadataBuilder::unknown(),
-        };
-        m.last_modified(Timestamp::try_from(
-            meta.modified().map_err(new_std_io_error)?,
-        )?);
+        let m = file_metadata(&meta)?;
 
         // Read user metadata from xattr on Unix systems
         #[cfg(unix)]
-        {
+        let m = {
+            let mut m = m;
             let user_metadata = Self::get_user_metadata(&p)?;
             if !user_metadata.is_empty() {
                 m.user_metadata(user_metadata);
             }
-        }
+            m
+        };
 
         Ok(m.build())
     }
@@ -356,6 +360,48 @@ impl FsCore {
 
         Ok(())
     }
+}
+
+pub(super) fn create_dir_all(path: &Path, _mode: Option<u32>) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    if let Some(mode) = _mode {
+        builder.mode(mode);
+    }
+    builder.create(path)
+}
+
+pub(super) fn file_metadata(meta: &std::fs::Metadata) -> Result<MetadataBuilder> {
+    let mut metadata = if meta.is_file() {
+        MetadataBuilder::file(meta.len())
+    } else if meta.is_dir() {
+        MetadataBuilder::dir()
+    } else {
+        MetadataBuilder::unknown()
+    };
+    metadata.last_modified(Timestamp::try_from(
+        meta.modified().map_err(new_std_io_error)?,
+    )?);
+    #[cfg(unix)]
+    if meta.is_file() {
+        metadata.etag(file_etag(meta));
+    }
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+pub(super) fn file_etag(meta: &std::fs::Metadata) -> String {
+    format!(
+        "\"{:x}-{:x}-{:x}-{:x}-{:x}-{:x}-{:x}\"",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
 }
 
 /// Prefix for user xattr namespace on Linux.

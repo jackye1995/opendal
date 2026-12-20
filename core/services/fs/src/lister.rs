@@ -994,6 +994,10 @@ mod glob_tests {
             capability: Capability::new().with_list(true).with_list_with_glob(true),
             root: root.path().canonicalize().unwrap(),
             atomic_write_dir: None,
+            #[cfg(unix)]
+            file_mode: None,
+            #[cfg(unix)]
+            dir_mode: None,
             direct_io: false,
             buf_pool: oio::PooledBuf::new(1),
         });

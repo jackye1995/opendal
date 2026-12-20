@@ -26,7 +26,7 @@ use super::config::FsConfig;
 use super::core::*;
 use super::deleter::FsDeleter;
 use super::lister::FsLister;
-use super::reader::FsReader;
+use super::reader::{FsReader, FsReaderHandle};
 use super::writer::FsLazyWriter;
 use opendal_core::raw::*;
 use opendal_core::*;
@@ -68,6 +68,18 @@ impl FsBuilder {
         self
     }
 
+    /// Set the Unix permission bits for newly created files, subject to the umask.
+    pub fn file_mode(mut self, mode: u32) -> Self {
+        self.config.file_mode = Some(mode);
+        self
+    }
+
+    /// Set the Unix permission bits for newly created directories, subject to the umask.
+    pub fn dir_mode(mut self, mode: u32) -> Self {
+        self.config.dir_mode = Some(mode);
+        self
+    }
+
     /// Bypass the page cache for file reads and writes on Linux. Defaults to `false`.
     pub fn direct_io(mut self, enabled: bool) -> Self {
         self.config.direct_io = enabled;
@@ -80,6 +92,18 @@ impl Builder for FsBuilder {
 
     fn build(self) -> Result<impl Service> {
         debug!("backend build started: {:?}", self);
+
+        for mode in [self.config.file_mode, self.config.dir_mode]
+            .into_iter()
+            .flatten()
+        {
+            if !cfg!(unix) || mode & !0o777 != 0 {
+                return Err(Error::new(
+                    ErrorKind::ConfigInvalid,
+                    "file_mode and dir_mode require Unix permission bits in 0o000..=0o777",
+                ));
+            }
+        }
 
         let direct_io = self.config.direct_io;
         if direct_io && !cfg!(target_os = "linux") {
@@ -102,7 +126,7 @@ impl Builder for FsBuilder {
         if let Err(e) = std::fs::metadata(&root)
             && e.kind() == std::io::ErrorKind::NotFound
         {
-            std::fs::create_dir_all(&root).map_err(|e| {
+            create_dir_all(&root, self.config.dir_mode).map_err(|e| {
                 Error::new(ErrorKind::Unexpected, "create root dir failed")
                     .with_operation("Builder::build")
                     .with_context("root", root.to_string_lossy())
@@ -117,7 +141,7 @@ impl Builder for FsBuilder {
             && let Err(e) = std::fs::metadata(d)
             && e.kind() == std::io::ErrorKind::NotFound
         {
-            std::fs::create_dir_all(d).map_err(|e| {
+            create_dir_all(d, self.config.dir_mode).map_err(|e| {
                 Error::new(ErrorKind::Unexpected, "create atomic write dir failed")
                     .with_operation("Builder::build")
                     .with_context("atomic_write_dir", d.to_string_lossy())
@@ -164,6 +188,7 @@ impl Builder for FsBuilder {
                     .with_write_can_append(!direct_io)
                     .with_write_can_multi(true)
                     .with_write_with_if_not_exists(true)
+                    .with_write_with_if_match(cfg!(unix) && atomic_write_dir.is_some())
                     .with_write_with_user_metadata(cfg!(unix))
                     .with_create_dir(true)
                     .with_delete(true)
@@ -177,6 +202,10 @@ impl Builder for FsBuilder {
                     .with_rename_with_if_not_exists(cfg!(target_os = "linux")),
                 root,
                 atomic_write_dir,
+                #[cfg(unix)]
+                file_mode: self.config.file_mode,
+                #[cfg(unix)]
+                dir_mode: self.config.dir_mode,
                 direct_io,
                 buf_pool: oio::PooledBuf::new(16).with_initial_capacity(256 * 1024),
             }),
@@ -226,14 +255,27 @@ impl Service for FsBackend {
     }
 
     fn read(&self, _ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
-        Ok(oio::PositionReader::new(FsReader::new(
-            self.core.clone(),
-            path,
-            args,
-        )))
+        Ok(
+            oio::PositionReader::new(FsReader::new(self.core.clone(), path, args))
+                .with_metadata(FsReaderHandle::metadata),
+        )
     }
 
     fn write(&self, ctx: &OperationContext, path: &str, op: OpWrite) -> Result<Self::Writer> {
+        if op.if_match().is_some() {
+            if !self.core.capability.write_with_if_match() || op.append() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "if_match requires an atomic_write_dir on Unix and a non-append write",
+                ));
+            }
+            if op.if_not_exists() {
+                return Err(Error::new(
+                    ErrorKind::ConditionNotMatch,
+                    "if_match and if_not_exists cannot both match",
+                ));
+            }
+        }
         if self.core.direct_io && op.append() {
             return Err(Error::new(
                 ErrorKind::Unsupported,

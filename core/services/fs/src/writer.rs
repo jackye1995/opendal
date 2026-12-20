@@ -19,6 +19,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,8 +29,11 @@ use bytes::Buf;
 use bytes::Bytes;
 use tokio::io::AsyncWriteExt;
 
+#[cfg(unix)]
+use super::core::file_etag;
 use super::core::{
-    ErrorContext, FsCore, parse_error, parse_rename_error, publish_staged_file, refine_path_error,
+    ErrorContext, FsCore, file_metadata, parse_error, parse_rename_error, publish_staged_file,
+    refine_path_error,
 };
 #[cfg(target_os = "linux")]
 use super::direct_io::DirectIoAlignment;
@@ -157,6 +162,10 @@ pub struct FsWriter {
     /// The staging path for a write that publishes the file on close.
     temp_path: Option<PathBuf>,
     if_not_exists: bool,
+    #[cfg(unix)]
+    if_match: Option<String>,
+    #[cfg(unix)]
+    file_mode: Option<u32>,
     f: tokio::fs::File,
     #[cfg(target_os = "linux")]
     direct_io: Option<DirectIoAlignment>,
@@ -170,7 +179,13 @@ pub struct FsWriter {
 
 impl FsWriter {
     async fn create(core: &FsCore, path: &str, op: &OpWrite) -> Result<Self> {
-        let target_path = core.ensure_write_abs_path(&core.root, path).await?;
+        let target_path = if op.if_match().is_some() {
+            core.root_join(path)?
+        } else {
+            core.ensure_write_abs_path(&core.root, path).await?
+        };
+        #[cfg(unix)]
+        let create_mode = core.file_mode.or_else(|| op.if_match().map(|_| 0o600));
 
         #[cfg(unix)]
         let user_metadata = op.user_metadata().map(|metadata| {
@@ -222,7 +237,7 @@ impl FsWriter {
                 ServiceOperation("OpenForWrite")
             };
             let (f, alignment) = tokio::task::spawn_blocking(move || {
-                DirectIoAlignment::open_for_write(&open_path, operation, create_new)
+                DirectIoAlignment::open_for_write(&open_path, operation, create_new, create_mode)
             })
             .await
             .map_err(new_task_join_error)??;
@@ -230,6 +245,8 @@ impl FsWriter {
                 target_path,
                 temp_path,
                 if_not_exists: op.if_not_exists(),
+                if_match: op.if_match().map(str::to_owned),
+                file_mode: core.file_mode,
                 f: tokio::fs::File::from_std(f),
                 direct_io: Some(alignment),
                 #[cfg(unix)]
@@ -241,6 +258,10 @@ impl FsWriter {
 
         let mut options = OpenOptions::new();
         options.write(true);
+        #[cfg(unix)]
+        if let Some(mode) = create_mode {
+            options.mode(mode);
+        }
         let operation = if temp_path.is_some() {
             options.create_new(true);
             ServiceOperation("OpenTemporaryFile")
@@ -268,6 +289,10 @@ impl FsWriter {
             target_path,
             temp_path,
             if_not_exists: op.if_not_exists(),
+            #[cfg(unix)]
+            if_match: op.if_match().map(str::to_owned),
+            #[cfg(unix)]
+            file_mode: core.file_mode,
             f,
             #[cfg(target_os = "linux")]
             direct_io: None,
@@ -313,28 +338,90 @@ impl FsWriter {
         }
     }
 
-    async fn commit_staged_file(&self) -> Result<()> {
+    async fn commit(&self, file: File) -> Result<Metadata> {
         let Some(temp_path) = &self.temp_path else {
-            return Ok(());
+            return Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build());
         };
 
-        let result = if self.if_not_exists {
+        #[cfg(unix)]
+        let result = {
             let temp_path = temp_path.clone();
             let target_path = self.target_path.clone();
-            tokio::task::spawn_blocking(move || publish_staged_file(&temp_path, &target_path))
-                .await
-                .map_err(new_task_join_error)?
-        } else {
-            match tokio::fs::rename(temp_path, &self.target_path).await {
-                Ok(()) => Ok(()),
-                Err(err) => Err(parse_rename_error(
-                    refine_path_error(err, &self.target_path).await,
-                )),
-            }
+            let if_not_exists = self.if_not_exists;
+            let if_match = self.if_match.clone();
+            let file_mode = self.file_mode;
+            tokio::task::spawn_blocking(move || {
+                let lock = File::open(target_path.parent().expect("target has parent"))
+                    .map_err(|err| if_match_path_error(err, if_match.as_deref()))?;
+                // Lock the parent inode since publication replaces the target inode.
+                lock.lock().map_err(new_std_io_error)?;
+
+                if if_not_exists {
+                    publish_staged_file(&temp_path, &target_path)?;
+                } else {
+                    let previous = match std::fs::symlink_metadata(&target_path) {
+                        Ok(meta) if meta.is_file() => Some(meta),
+                        Ok(_) => None,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => return Err(if_match_path_error(err, if_match.as_deref())),
+                    };
+                    if let Some(expected) = if_match.as_deref()
+                        && !previous
+                            .as_ref()
+                            .is_some_and(|meta| file_etag(meta) == expected)
+                    {
+                        return Err(if_match_failed());
+                    }
+                    if let Some(previous) = previous {
+                        let mut mode = previous.permissions().mode() & 0o777;
+                        let current = file
+                            .metadata()
+                            .map_err(new_std_io_error)?
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        if file_mode.is_some() {
+                            mode &= current;
+                        }
+                        if mode != current {
+                            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                                .map_err(new_std_io_error)?;
+                            file.sync_all().map_err(new_std_io_error)?;
+                        }
+                    }
+                    std::fs::rename(&temp_path, &target_path).map_err(|err| {
+                        if if_match.is_some() {
+                            if_match_path_error(err, if_match.as_deref())
+                        } else {
+                            parse_rename_error(err)
+                        }
+                    })?;
+                }
+                Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build())
+            })
+            .await
+            .map_err(new_task_join_error)?
         };
 
+        #[cfg(not(unix))]
+        let result = async {
+            if self.if_not_exists {
+                let temp_path = temp_path.clone();
+                let target_path = self.target_path.clone();
+                tokio::task::spawn_blocking(move || publish_staged_file(&temp_path, &target_path))
+                    .await
+                    .map_err(new_task_join_error)??;
+            } else if let Err(err) = tokio::fs::rename(temp_path, &self.target_path).await {
+                return Err(parse_rename_error(
+                    refine_path_error(err, &self.target_path).await,
+                ));
+            }
+            Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build())
+        }
+        .await;
+
         match result {
-            Ok(()) => Ok(()),
+            Ok(metadata) => Ok(metadata),
             Err(err) => {
                 let err = if self.if_not_exists {
                     err.set_permanent()
@@ -344,6 +431,28 @@ impl FsWriter {
                 Err(self.cleanup_staged_on_permanent_error(err).await)
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn if_match_failed() -> Error {
+    Error::new(
+        ErrorKind::ConditionNotMatch,
+        "file is missing or no longer matches if_match",
+    )
+}
+
+#[cfg(unix)]
+fn if_match_path_error(err: std::io::Error, if_match: Option<&str>) -> Error {
+    if if_match.is_some()
+        && matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    {
+        if_match_failed().set_source(err)
+    } else {
+        parse_rename_error(err)
     }
 }
 
@@ -374,14 +483,14 @@ impl oio::Write for FsWriter {
             return Err(self.cleanup_staged_on_permanent_error(err).await);
         }
 
-        self.commit_staged_file().await?;
-
-        let file_meta = self.f.metadata().await.map_err(new_std_io_error)?;
-        let mut meta = MetadataBuilder::file(file_meta.len());
-        meta.last_modified(Timestamp::try_from(
-            file_meta.modified().map_err(new_std_io_error)?,
-        )?);
-        Ok(meta.build())
+        let file = self
+            .f
+            .try_clone()
+            .await
+            .map_err(new_std_io_error)?
+            .into_std()
+            .await;
+        self.commit(file).await
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -459,25 +568,7 @@ impl oio::PositionWrite for FsWriter {
             return Err(self.cleanup_staged_on_permanent_error(err).await);
         }
 
-        self.commit_staged_file().await?;
-
-        let file_meta = f.metadata().map_err(new_std_io_error)?;
-        let mode = if file_meta.is_file() {
-            EntryMode::FILE
-        } else if file_meta.is_dir() {
-            EntryMode::DIR
-        } else {
-            EntryMode::Unknown
-        };
-        let mut meta = match mode {
-            EntryMode::FILE => MetadataBuilder::file(file_meta.len()),
-            EntryMode::DIR => MetadataBuilder::dir(),
-            EntryMode::Unknown => MetadataBuilder::unknown(),
-        };
-        meta.last_modified(Timestamp::try_from(
-            file_meta.modified().map_err(new_std_io_error)?,
-        )?);
-        Ok(meta.build())
+        self.commit(f).await
     }
 
     async fn abort(&self) -> Result<()> {
@@ -538,6 +629,140 @@ mod tests {
             None => builder,
         };
         Operator::new(builder).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_if_match_preserves_versions_and_permissions() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let staging = temp.path().join("stage");
+        let op = Operator::new(
+            crate::Fs::default()
+                .root(root.to_str().unwrap())
+                .atomic_write_dir(staging.to_str().unwrap())
+                .dir_mode(0o700)
+                .file_mode(0o600),
+        )?;
+        let peer = operator(&root, Some(&staging));
+        let key = "private/file";
+        let initial = op.write_with(key, "").if_not_exists(true).await?;
+        let tag = initial.etag().unwrap();
+        let reader = op.reader(key).await?;
+        assert!(reader.read(..).await?.is_empty());
+        let observed = reader.metadata().unwrap();
+        assert_eq!(observed.etag(), Some(tag));
+        assert_eq!(observed.last_modified(), initial.last_modified());
+
+        let mut candidate = op.writer_with(key).if_match(tag).await?;
+        candidate.write("candidate").await?;
+        assert!(peer.read(key).await?.is_empty());
+        let winner = peer.write_with(key, "winner").if_match(tag).await?;
+        assert_eq!(
+            candidate.close().await.unwrap_err().kind(),
+            ErrorKind::ConditionNotMatch
+        );
+        assert_eq!(reader.metadata().unwrap().etag(), Some(tag));
+        assert!(reader.read(..).await?.is_empty());
+        let current = op.reader(key).await?;
+        assert_eq!(current.read(..).await?.to_vec(), b"winner");
+        let metadata = current.metadata().unwrap();
+        assert_ne!(metadata.etag(), Some(tag));
+        assert_eq!(metadata.etag(), winner.etag());
+        assert_eq!(metadata.last_modified(), winner.last_modified());
+        assert_eq!(op.stat(key).await?.etag(), winner.etag());
+        for (path, mode) in [
+            (root.join(key), 0o600),
+            (root.join("private"), 0o700),
+            (staging.clone(), 0o700),
+        ] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+
+        op.delete(key).await?;
+        let err = op
+            .write_with(key, "missing")
+            .if_match(winner.etag().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+        let err = op
+            .write_with("missing/file", "missing")
+            .if_match(tag)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+        assert!(!root.join("missing").exists());
+        assert!(staging_is_empty(&staging));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_if_match_coordinates_processes() -> Result<()> {
+        const ROOT: &str = "OPENDAL_FS_CAS_TEST_ROOT";
+        const TAG: &str = "OPENDAL_FS_CAS_TEST_TAG";
+        const STAGE: &str = "OPENDAL_FS_CAS_TEST_STAGE";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let stage = std::env::var(STAGE).unwrap();
+            let root = Path::new(&root);
+            let op = operator(root, Some(&root.join(&stage)));
+            let tag = std::env::var(TAG).unwrap();
+            let mut writer = op.writer_with("file").if_match(&tag).await?;
+            writer.write(stage.clone()).await?;
+            std::fs::write(root.join(format!("{stage}.ready")), "").unwrap();
+            let start = std::time::Instant::now();
+            while !root.join("go").exists() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(15));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            match writer.close().await {
+                Ok(_) => std::fs::write(root.join(format!("{stage}.won")), "").unwrap(),
+                Err(err) => assert_eq!(err.kind(), ErrorKind::ConditionNotMatch),
+            }
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let op = operator(root, Some(&root.join("stage")));
+        let initial = op.write("file", "original").await?;
+        let mut children: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|stage| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "writer::tests::staged_if_match_coordinates_processes",
+                    ])
+                    .env(ROOT, root)
+                    .env(TAG, initial.etag().unwrap())
+                    .env(STAGE, stage)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        while !root.join("first.ready").exists() || !root.join("second.ready").exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::write(root.join("go"), "").unwrap();
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+        }
+        let winners: Vec<_> = ["first", "second"]
+            .into_iter()
+            .filter(|stage| root.join(format!("{stage}.won")).exists())
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(op.read("file").await?.to_vec(), winners[0].as_bytes());
+        assert!(staging_is_empty(&root.join("first")));
+        assert!(staging_is_empty(&root.join("second")));
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -760,6 +985,10 @@ mod tests {
             capability: Capability::default(),
             root: root.clone(),
             atomic_write_dir: Some(staging.clone()),
+            #[cfg(unix)]
+            file_mode: None,
+            #[cfg(unix)]
+            dir_mode: None,
             direct_io: false,
             buf_pool: oio::PooledBuf::new(1),
         });
@@ -802,6 +1031,8 @@ mod tests {
             capability: Capability::default(),
             root: root.clone(),
             atomic_write_dir: Some(staging.clone()),
+            file_mode: None,
+            dir_mode: None,
             direct_io: false,
             buf_pool: oio::PooledBuf::new(1),
         });

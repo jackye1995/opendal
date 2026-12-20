@@ -50,6 +50,18 @@ impl FsDeleter {
         } else if remove_as_dir {
             tokio::fs::remove_dir(path).await
         } else {
+            #[cfg(unix)]
+            {
+                let path = path.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let lock = std::fs::File::open(path.parent().expect("target has parent"))?;
+                    lock.lock()?;
+                    std::fs::remove_file(path)
+                })
+                .await
+                .map_err(new_task_join_error)?
+            }
+            #[cfg(not(unix))]
             tokio::fs::remove_file(path).await
         };
         match result {
