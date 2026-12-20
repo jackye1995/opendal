@@ -101,7 +101,7 @@ impl oio::PositionRead for FsReader {
                 ));
             }
 
-            let metadata = file_metadata(&metadata)?.build();
+            let metadata = file_metadata(&metadata, core.capability.write_with_if_match())?.build();
             if let Some(modified) = metadata.last_modified() {
                 if if_modified_since.is_some_and(|since| modified <= since) {
                     return Err(Error::new(

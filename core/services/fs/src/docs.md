@@ -22,9 +22,9 @@ the modification time reported by the opened file's metadata, including
 subsecond precision when available. When both conditions are set, both must
 match.
 
-On Unix, file metadata from a read includes the ETag and modification time
+On Unix with `atomic_write_dir` configured, read metadata includes the ETag and modification time
 of the opened file. After `reader.read(..).await?`, use `reader.metadata()`
-to get the metadata for that read. Successful writes and stat calls return
+to get the metadata for that read. Successful staged writes and stat calls return
 the same ETag while the file version remains current.
 
 ## Write

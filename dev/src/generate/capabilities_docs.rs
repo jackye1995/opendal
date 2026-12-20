@@ -673,6 +673,11 @@ fn describe_bool_condition(expr: &Expr, rel_path: &str) -> Result<String> {
                             .to_string(),
                     );
                 }
+                if ident == "fs_can_if_match" {
+                    return Ok(
+                        "Unix only, requires `atomic_write_dir` and a non-append write".to_string(),
+                    );
+                }
                 if let Some(rest) = ident.strip_prefix("has_") {
                     return Ok(format!("Requires `{rest}`"));
                 }

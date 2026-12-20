@@ -1461,6 +1461,7 @@
         "write_can_append": "When `direct_io` is disabled",
         "write_can_empty": true,
         "write_can_multi": true,
+        "write_with_if_match": "Unix only, requires `atomic_write_dir` and a non-append write",
         "write_with_if_not_exists": true,
         "write_with_user_metadata": "Unix only"
       }

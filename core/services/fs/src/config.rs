@@ -31,12 +31,6 @@ pub struct FsConfig {
     /// tmp dir for atomic write
     pub atomic_write_dir: Option<String>,
 
-    /// Unix permission bits for newly created files, subject to the process umask.
-    pub file_mode: Option<u32>,
-
-    /// Unix permission bits for newly created directories, subject to the process umask.
-    pub dir_mode: Option<u32>,
-
     /// Bypass the page cache for file reads and writes on Linux. Defaults to `false`.
     pub direct_io: bool,
 }
@@ -72,7 +66,10 @@ impl opendal_core::Configurator for FsConfig {
     }
 
     fn into_builder(self) -> Self::Builder {
-        FsBuilder { config: self }
+        FsBuilder {
+            config: self,
+            ..Default::default()
+        }
     }
 }
 

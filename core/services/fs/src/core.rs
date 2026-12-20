@@ -127,7 +127,7 @@ impl FsCore {
                 return Err(new_std_io_error(err));
             }
         };
-        let m = file_metadata(&meta)?;
+        let m = file_metadata(&meta, self.capability.write_with_if_match())?;
 
         // Read user metadata from xattr on Unix systems
         #[cfg(unix)]
@@ -372,7 +372,10 @@ pub(super) fn create_dir_all(path: &Path, _mode: Option<u32>) -> std::io::Result
     builder.create(path)
 }
 
-pub(super) fn file_metadata(meta: &std::fs::Metadata) -> Result<MetadataBuilder> {
+pub(super) fn file_metadata(
+    meta: &std::fs::Metadata,
+    _include_etag: bool,
+) -> Result<MetadataBuilder> {
     let mut metadata = if meta.is_file() {
         MetadataBuilder::file(meta.len())
     } else if meta.is_dir() {
@@ -384,7 +387,7 @@ pub(super) fn file_metadata(meta: &std::fs::Metadata) -> Result<MetadataBuilder>
         meta.modified().map_err(new_std_io_error)?,
     )?);
     #[cfg(unix)]
-    if meta.is_file() {
+    if _include_etag && meta.is_file() {
         metadata.etag(file_etag(meta));
     }
     Ok(metadata)

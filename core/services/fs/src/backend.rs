@@ -36,6 +36,8 @@ use opendal_core::*;
 #[derive(Debug, Default)]
 pub struct FsBuilder {
     pub(super) config: FsConfig,
+    pub(super) file_mode: Option<u32>,
+    pub(super) dir_mode: Option<u32>,
 }
 
 impl FsBuilder {
@@ -70,13 +72,13 @@ impl FsBuilder {
 
     /// Set the Unix permission bits for newly created files, subject to the umask.
     pub fn file_mode(mut self, mode: u32) -> Self {
-        self.config.file_mode = Some(mode);
+        self.file_mode = Some(mode);
         self
     }
 
     /// Set the Unix permission bits for newly created directories, subject to the umask.
     pub fn dir_mode(mut self, mode: u32) -> Self {
-        self.config.dir_mode = Some(mode);
+        self.dir_mode = Some(mode);
         self
     }
 
@@ -93,10 +95,7 @@ impl Builder for FsBuilder {
     fn build(self) -> Result<impl Service> {
         debug!("backend build started: {:?}", self);
 
-        for mode in [self.config.file_mode, self.config.dir_mode]
-            .into_iter()
-            .flatten()
-        {
+        for mode in [self.file_mode, self.dir_mode].into_iter().flatten() {
             if !cfg!(unix) || mode & !0o777 != 0 {
                 return Err(Error::new(
                     ErrorKind::ConfigInvalid,
@@ -126,7 +125,7 @@ impl Builder for FsBuilder {
         if let Err(e) = std::fs::metadata(&root)
             && e.kind() == std::io::ErrorKind::NotFound
         {
-            create_dir_all(&root, self.config.dir_mode).map_err(|e| {
+            create_dir_all(&root, self.dir_mode).map_err(|e| {
                 Error::new(ErrorKind::Unexpected, "create root dir failed")
                     .with_operation("Builder::build")
                     .with_context("root", root.to_string_lossy())
@@ -141,7 +140,7 @@ impl Builder for FsBuilder {
             && let Err(e) = std::fs::metadata(d)
             && e.kind() == std::io::ErrorKind::NotFound
         {
-            create_dir_all(d, self.config.dir_mode).map_err(|e| {
+            create_dir_all(d, self.dir_mode).map_err(|e| {
                 Error::new(ErrorKind::Unexpected, "create atomic write dir failed")
                     .with_operation("Builder::build")
                     .with_context("atomic_write_dir", d.to_string_lossy())
@@ -175,6 +174,7 @@ impl Builder for FsBuilder {
             })
             .unwrap_or(Ok(None))?;
 
+        let fs_can_if_match = cfg!(unix) && atomic_write_dir.is_some();
         Ok(FsBackend {
             core: Arc::new(FsCore {
                 info: ServiceInfo::new(FS_SCHEME, root.to_string_lossy(), ""),
@@ -188,7 +188,7 @@ impl Builder for FsBuilder {
                     .with_write_can_append(!direct_io)
                     .with_write_can_multi(true)
                     .with_write_with_if_not_exists(true)
-                    .with_write_with_if_match(cfg!(unix) && atomic_write_dir.is_some())
+                    .with_write_with_if_match(fs_can_if_match)
                     .with_write_with_user_metadata(cfg!(unix))
                     .with_create_dir(true)
                     .with_delete(true)
@@ -203,9 +203,9 @@ impl Builder for FsBuilder {
                 root,
                 atomic_write_dir,
                 #[cfg(unix)]
-                file_mode: self.config.file_mode,
+                file_mode: self.file_mode,
                 #[cfg(unix)]
-                dir_mode: self.config.dir_mode,
+                dir_mode: self.dir_mode,
                 direct_io,
                 buf_pool: oio::PooledBuf::new(16).with_initial_capacity(256 * 1024),
             }),
@@ -255,10 +255,12 @@ impl Service for FsBackend {
     }
 
     fn read(&self, _ctx: &OperationContext, path: &str, args: OpRead) -> Result<Self::Reader> {
-        Ok(
-            oio::PositionReader::new(FsReader::new(self.core.clone(), path, args))
-                .with_metadata(FsReaderHandle::metadata),
-        )
+        let reader = oio::PositionReader::new(FsReader::new(self.core.clone(), path, args));
+        Ok(if self.core.capability.write_with_if_match() {
+            reader.with_metadata(FsReaderHandle::metadata)
+        } else {
+            reader
+        })
     }
 
     fn write(&self, ctx: &OperationContext, path: &str, op: OpWrite) -> Result<Self::Writer> {

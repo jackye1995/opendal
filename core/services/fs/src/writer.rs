@@ -340,7 +340,7 @@ impl FsWriter {
 
     async fn commit(&self, file: File) -> Result<Metadata> {
         let Some(temp_path) = &self.temp_path else {
-            return Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build());
+            return Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?, false)?.build());
         };
 
         #[cfg(unix)]
@@ -366,9 +366,9 @@ impl FsWriter {
                         Err(err) => return Err(if_match_path_error(err, if_match.as_deref())),
                     };
                     if let Some(expected) = if_match.as_deref()
-                        && !previous
+                        && previous
                             .as_ref()
-                            .is_some_and(|meta| file_etag(meta) == expected)
+                            .is_none_or(|meta| file_etag(meta) != expected)
                     {
                         return Err(if_match_failed());
                     }
@@ -397,7 +397,7 @@ impl FsWriter {
                         }
                     })?;
                 }
-                Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build())
+                Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?, true)?.build())
             })
             .await
             .map_err(new_task_join_error)?
@@ -416,7 +416,7 @@ impl FsWriter {
                     refine_path_error(err, &self.target_path).await,
                 ));
             }
-            Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?)?.build())
+            Ok(file_metadata(&file.metadata().map_err(new_std_io_error)?, false)?.build())
         }
         .await;
 
