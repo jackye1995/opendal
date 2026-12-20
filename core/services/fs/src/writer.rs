@@ -1057,7 +1057,8 @@ mod tests {
         assert!(!root.join("file").exists());
         assert_eq!(FsCore::get_user_metadata(&temp_path).unwrap(), expected);
 
-        writer.commit_staged_file().await.unwrap();
+        let file = writer.f.try_clone().await.unwrap().into_std().await;
+        writer.commit(file).await.unwrap();
         assert_eq!(
             FsCore::get_user_metadata(&root.join("file")).unwrap(),
             expected

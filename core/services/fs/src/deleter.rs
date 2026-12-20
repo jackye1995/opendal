@@ -34,6 +34,7 @@ impl FsDeleter {
     }
 
     async fn remove_entry(
+        &self,
         path: &Path,
         file_type: std::fs::FileType,
         recursive: bool,
@@ -49,19 +50,16 @@ impl FsDeleter {
             tokio::fs::remove_dir_all(path).await
         } else if remove_as_dir {
             tokio::fs::remove_dir(path).await
+        } else if self.core.capability.write_with_if_match() {
+            let path = path.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let lock = std::fs::File::open(path.parent().expect("target has parent"))?;
+                lock.lock()?;
+                std::fs::remove_file(path)
+            })
+            .await
+            .map_err(new_task_join_error)?
         } else {
-            #[cfg(unix)]
-            {
-                let path = path.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    let lock = std::fs::File::open(path.parent().expect("target has parent"))?;
-                    lock.lock()?;
-                    std::fs::remove_file(path)
-                })
-                .await
-                .map_err(new_task_join_error)?
-            }
-            #[cfg(not(unix))]
             tokio::fs::remove_file(path).await
         };
         match result {
@@ -83,7 +81,7 @@ impl FsDeleter {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(new_std_io_error(err)),
             };
-            Self::remove_entry(&entry.path(), file_type, true).await?;
+            self.remove_entry(&entry.path(), file_type, true).await?;
         }
 
         Ok(())
@@ -130,7 +128,7 @@ impl oio::OneShotDelete for FsDeleter {
             }
         }
 
-        Self::remove_entry(&p, file_type, args.recursive()).await
+        self.remove_entry(&p, file_type, args.recursive()).await
     }
 }
 
