@@ -702,6 +702,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rapid_replacements_do_not_revive_a_stale_etag() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let op = operator(temp.path(), Some(&temp.path().join("stage")));
+        let mut versions = HashMap::new();
+        for value in 0..128u32 {
+            let result = op.write("item", value.to_le_bytes().to_vec()).await?;
+            let tag = result.etag().unwrap();
+            if let Some(previous) = versions.insert(tag.to_owned(), value) {
+                let write = op.write_with("item", "late").if_match(tag).await;
+                panic!("version {previous} matched {value} after inode reuse: {write:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn staged_if_match_coordinates_processes() -> Result<()> {
         const ROOT: &str = "OPENDAL_FS_CAS_TEST_ROOT";
         const TAG: &str = "OPENDAL_FS_CAS_TEST_TAG";
